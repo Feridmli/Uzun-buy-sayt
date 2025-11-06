@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="az">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>BearHustle — ApeChain Seaport Marketplace (LightClient + On-site Buy)</title>
+
+<!-- Ethers & Seaport-js -->
+<script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@opensea/seaport-js@1.3.0/dist/index.min.js"></script>
+
+<style>
+:root{--bg:#0c0c0c;--card:#111;--accent:#ffb300;--muted:#bbb}
+body{background:var(--bg);color:#fff;font-family:Inter,Arial,Helvetica,sans-serif;margin:0;padding:18px}
+.container{max-width:1100px;margin:0 auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1{font-size:20px;margin:0;color:var(--accent)}
+.controls{display:flex;gap:8px;align-items:center}
+button{background:var(--accent);color:#000;border:none;padding:8px 12px;border-radius:10px;cursor:pointer;font-weight:600}
+.card{background:var(--card);border:1px solid #222;padding:14px;border-radius:12px;margin-top:14px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+.tab{padding:8px 12px;border-radius:8px;cursor:pointer;background:#161616;color:#ddd}
+.tab.active{background:var(--accent);color:#000}
+.list{display:flex;flex-direction:column;gap:8px}
+.item{display:flex;justify-content:space-between;align-items:center;padding:12px;border-radius:10px;border:1px solid #1a1a1a}
+.muted{color:var(--muted);font-size:13px}
+.small{font-size:13px;color:#ddd}
+.left{display:flex;gap:12px;align-items:center}
+.thumb{width:84px;height:84px;background:#000;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#777;font-size:12px;overflow:hidden}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.row{display:flex;gap:8px;align-items:center}
+.alert{background:#311b00;padding:10px;border-radius:8px;margin-top:10px;color:#ffdca8}
+footer{margin-top:18px;color:#aaa;font-size:13px}
+@media (max-width:700px){ .left{flex-direction:column;align-items:flex-start} .thumb{width:64px;height:64px} }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>BearHustle Marketplace 🦧 (ApeChain)</h1>
+    <div class="controls">
+      <button id="connectBtn">🔗 Cüzdanı qoş</button>
+      <button id="disconnectBtn" style="display:none;background:#444;color:#fff;">🚫 Ayır</button>
+      <span id="addr" class="small" style="margin-left:8px"></span>
+    </div>
+  </header>
+
+  <div class="card">
+    <p class="muted">Bu səhifə Seaport (OpenSea) orderlərini ApeChain üzərindən birbaşa oxuyur. Kontrakt: <code>0x2Fab352aB90EF845598D2c33F947A9097484a178</code></p>
+
+    <div style="display:flex; gap:8px; margin-top:8px;">
+      <input id="contractInput" placeholder="NFT kontrakt (0x...)" value="0x2Fab352aB90EF845598D2c33F947A9097484a178"
+             style="flex:1;padding:8px;border-radius:8px;border:1px solid #222;background:#0b0b0b;color:#fff" />
+      <button id="loadBtn">📡 Listings yüklə</button>
+    </div>
+
+    <div id="reservoirWarning"></div>
+    <div id="listingsContainer" style="margin-top:12px"></div>
+  </div>
+
+  <footer>
+    Diqqət: "Buy" düyməsi real əməliyyat göndərə bilər — əvvəlcə kiçik məbləğlə test et. Əgər fulfill uğursuz olarsa, fallback olaraq OpenSea/Reservoir səhifəsinə yönləndirəcək.
+  </footer>
+</div>
+
+<script>
+/* ========== Konfiqurasiya ========== */
+const APECHAIN_RPC = "https://rpc.apechain.com";
+const provider = new ethers.providers.JsonRpcProvider(APECHAIN_RPC);
+const SEAPORT_ADDRESS = "0x00000000006c3852cbEf3e08E8dF289169EdE581"; // OpenSea Seaport canonical
+// ABI: OrderCreated + OrderFulfilled (basit event arg parsing)
+const SEAPORT_ABI = [
+  "event OrderCreated(bytes32 orderHash, address indexed offerer, address zone, tuple(address token, uint256 identifier, uint256 amount)[] offer, tuple(address token, uint256 identifier, uint256 amount, address payable recipient)[] consideration, uint8 orderType, uint256 startTime, uint256 endTime, bytes32 zoneHash, uint256 salt, bytes32 conduitKey)",
+  "event OrderFulfilled(bytes32 orderHash, address offerer, address zone, address recipient)"
+];
+const COLLECTION_DEFAULT = "0x2Fab352aB90EF845598D2c33F947A9097484a178";
+const DEFAULT_BLOCK_RANGE = 3000; // son N blok (tənzimlə) - artırsan RPC yükü artır
+const RESERVOIR_API = "https://api.reservoir.tools";
+const CHAIN_SLUG = "apechain";
+/* ================================== */
+
+let signer = null;
+let userAddress = null;
+let seaport = null;
+
+const connectBtn = document.getElementById("connectBtn");
+const disconnectBtn = document.getElementById("disconnectBtn");
+const addrSpan = document.getElementById("addr");
+const loadBtn = document.getElementById("loadBtn");
+const contractInput = document.getElementById("contractInput");
+const listingsContainer = document.getElementById("listingsContainer");
+const reservoirWarning = document.getElementById("reservoirWarning");
+
+function short(addr){ return addr ? addr.slice(0,6)+"..."+addr.slice(-4) : ""; }
+function el(tag, cls, html){ const e=document.createElement(tag); if(cls) e.className=cls; if(html!==undefined) e.innerHTML=html; return e; }
+function ipfsToHttp(uri){
+  if(!uri) return null;
+  if(uri.startsWith("ipfs://")) return uri.replace("ipfs://ipfs/","https://ipfs.io/ipfs/").replace("ipfs://","https://ipfs.io/ipfs/");
+  if(uri.startsWith("ipfs/")) return "https://ipfs.io/" + uri;
+  return uri;
+}
+
+async function connectWallet(){
+  if(!window.ethereum) return alert("Metamask tapılmadı. Zəhmət olmasa əlavə et.");
+  const web3Provider = new ethers.providers.Web3Provider(window.ethereum);
+  await web3Provider.send("eth_requestAccounts", []);
+  signer = web3Provider.getSigner();
+  userAddress = await signer.getAddress();
+  addrSpan.textContent = short(userAddress);
+  connectBtn.style.display = "none";
+  disconnectBtn.style.display = "inline-block";
+  // create seaport instance
+  seaport = new window.Seaport.Seaport(signer);
+  // preload owned view optionally
+}
+
+function disconnectWallet(){
+  signer = null;
+  userAddress = null;
+  seaport = null;
+  addrSpan.textContent = "";
+  connectBtn.style.display = "inline-block";
+  disconnectBtn.style.display = "none";
+}
+
+connectBtn.onclick = connectWallet;
+disconnectBtn.onclick = disconnectWallet;
+loadBtn.onclick = async ()=> {
+  const c = contractInput.value.trim();
+  if(!/^0x[a-fA-F0-9]{40}$/.test(c)) return alert("Düzgün kontrakt ünvanı daxil et!");
+  await loadListings(c);
+};
+
+/* ======= CORE: read Seaport OrderCreated events on-chain (light client) ======= */
+async function loadListings(contractAddress){
+  listingsContainer.innerHTML = el('div','muted','⏳ Son bloklardan Seaport orderləri oxunur...').outerHTML;
+  reservoirWarning.innerHTML = "";
+  try {
+    const latest = await provider.getBlockNumber();
+    const fromBlock = Math.max(0, latest - DEFAULT_BLOCK_RANGE);
+    const seaportContract = new ethers.Contract(SEAPORT_ADDRESS, SEAPORT_ABI, provider);
+
+    // query filter
+    const logs = await seaportContract.queryFilter("OrderCreated", fromBlock, latest);
+    if(!logs || logs.length===0){
+      listingsContainer.innerHTML = el('div','muted','Heç bir OrderCreated eventi tapılmadı son bloklarda.').outerHTML;
+      return;
+    }
+
+    // filter by offer token = collection
+    const filtered = logs.filter(log=>{
+      try{
+        const offers = log.args.offer || [];
+        return offers.some(o=>o.token && o.token.toLowerCase() === contractAddress.toLowerCase());
+      }catch(e){ return false; }
+    });
+
+    if(filtered.length===0){
+      listingsContainer.innerHTML = el('div','muted','Bu kolleksiya üçün aktiv order tapılmadı son bloklarda.').outerHTML;
+      return;
+    }
+
+    // Render each order: try to fetch metadata (tokenURI) for image
+    listingsContainer.innerHTML = "";
+    for(const log of filtered){
+      // some args may be BigNumber or nested; robust access
+      const offerer = log.args.offerer;
+      const offers = log.args.offer || [];
+      const considerations = log.args.consideration || [];
+      const offer0 = offers[0];
+      const consideration0 = considerations[0];
+      const tokenAddr = offer0 && offer0.token ? offer0.token : null;
+      const tokenId = offer0 && (offer0.identifier ? offer0.identifier.toString() : (offer0.id ? offer0.id.toString(): null));
+      const rawAmount = consideration0 && (consideration0.amount ? consideration0.amount.toString() : (consideration0.identifier ? consideration0.identifier.toString() : "0"));
+      // price in wei (usually)
+      let priceDisplay = "—";
+      try { priceDisplay = ethers.utils.formatEther(rawAmount); } catch(e){ priceDisplay = rawAmount; }
+
+      // Try to retrieve tokenURI by calling tokenURI on token contract
+      let imgUrl = null;
+      if(tokenAddr && tokenId){
+        try {
+          const ERC721_ABI = ["function tokenURI(uint256 tokenId) view returns (string)"];
+          const nft = new ethers.Contract(tokenAddr, ERC721_ABI, provider);
+          const tokUri = await nft.tokenURI(tokenId).catch(()=>null);
+          if(tokUri){
+            // tokenURI could be IPFS or JSON blob; if it's IPFS, convert
+            const resolved = ipfsToHttp(tokUri);
+            if(resolved && (resolved.startsWith("http://") || resolved.startsWith("https://"))){
+              // fetch JSON
+              const resp = await fetch(resolved);
+              if(resp.ok){
+                const json = await resp.json().catch(()=>null);
+                if(json){
+                  imgUrl = ipfsToHttp(json.image || json.image_url || null) || null;
+                }
+              }
+            } else if(tokUri.startsWith("data:application/json;base64,")){
+              try{
+                const b64 = tokUri.split(",")[1];
+                const txt = atob(b64);
+                const json = JSON.parse(txt);
+                imgUrl = ipfsToHttp(json.image || json.image_url || null) || null;
+              }catch(e){}
+            }
+          }
+        } catch(e){
+          console.warn("metadata fetch failed", e);
+        }
+      }
+
+      // Build UI element
+      const item = el('div','item');
+      const left = el('div','left');
+      const thumb = el('div','thumb');
+      thumb.innerHTML = imgUrl ? `<img src="${imgUrl}" alt="thumb">` : `#${tokenId || "—"}`;
+      left.appendChild(thumb);
+
+      const infoHtml = `<div style="font-weight:700">${tokenAddr ? tokenAddr.slice(0,8)+"...": ""} — #${tokenId || "—"}</div>
+        <div class="small muted">${priceDisplay} APE • Seller: ${short(offerer)}</div>`;
+      left.appendChild(el('div','', infoHtml));
+      item.appendChild(left);
+
+      // store raw order log data for attempt to fetch protocol-data
+      const buyBtn = el('button','','Buy');
+      // encode minimal identifiers to allow lookup
+      buyBtn.dataset.offerer = offerer;
+      buyBtn.dataset.token = tokenAddr;
+      buyBtn.dataset.tokenId = tokenId;
+      buyBtn.dataset.price = rawAmount;
+      buyBtn.dataset.orderHash = log.args.orderHash || log.topics?.[1] || "";
+      buyBtn.dataset.tx = log.transactionHash;
+      buyBtn.onclick = buyFlow;
+      const explore = el('button','','Explorer');
+      explore.onclick = ()=> window.open(`https://apescan.io/token/${contractInput.value.trim()}?a=${tokenId}`,'_blank');
+
+      const actions = el('div','row');
+      actions.appendChild(buyBtn); actions.appendChild(explore);
+      item.appendChild(actions);
+
+      listingsContainer.appendChild(item);
+    }
+
+  } catch(err){
+    console.error("loadListings error", err);
+    listingsContainer.innerHTML = el('div','muted','Xəta: ' + (err.message || err.toString())).outerHTML;
+    reservoirWarning.innerHTML = `<div class="alert">On-chain read uğursuz oldu. RPC limitləri və ya Seaport ABI dəyişə bilər. Əgər tez-tez belə olarsa, mən backend indexer verə bilərəm.</div>`;
+  }
+}
+
+/* ===== buyFlow: try to fetch full order protocol data via Reservoir (best-effort) and fulfill with seaport-js ===== */
+async function buyFlow(e){
+  const btn = e.currentTarget;
+  if(!btn.dataset.tokenId) return alert("TokenId tapılmır");
+  if(!userAddress || !seaport){
+    // try connect modal
+    const ok = confirm("Əvvəlcə cüzdanı qoşmaq istəyirsən?");
+    if(ok) connectWallet();
+    return;
+  }
+
+  try{
+    btn.disabled = true;
+    btn.textContent = "Sorgulanır...";
+
+    // 1) Best-effort: try Reservoir orders endpoint to fetch protocol data (Reservoir stores protocol_data including signature)
+    // Note: Reservoir might not support apechain orders; we try.
+    const contract = contractInput.value.trim();
+    const tokenId = btn.dataset.tokenId;
+    const reservoirUrl = `${RESERVOIR_API}/orders/asks/v3?contract=${contract}&tokenId=${tokenId}&chain=${CHAIN_SLUG}&limit=1`;
+    let orderObj = null;
+    try {
+      const r = await fetch(reservoirUrl, { headers: { accept: "application/json" }});
+      if(r.ok){
+        const j = await r.json();
+        if(j && j.orders && j.orders.length>0){
+          orderObj = j.orders[0];
+        }
+      }
+    } catch(err){
+      console.warn("Reservoir fetch failed", err);
+    }
+
+    if(orderObj && (orderObj.rawData || orderObj.protocol_data)){
+      // good: we have protocol_data; try seaport.fulfillOrder with it
+      btn.textContent = "FulfillOrder icra olunur...";
+      const rawProtocol = orderObj.rawData || orderObj.protocol_data;
+      // seaport-js expects { order: <protocolData>, accountAddress }
+      const { executeAllActions } = await seaport.fulfillOrder({
+        order: rawProtocol,
+        accountAddress: userAddress
+      });
+      const tx = await executeAllActions();
+      alert("Tx göndərildi: " + tx.hash);
+      // refresh view after short delay
+      setTimeout(()=> loadListings(contractInput.value.trim()), 6000);
+      return;
+    }
+
+    // 2) If Reservoir didn't return protocol_data, try OpenSea Orders API (may require API key). We'll attempt a best-effort fetch from opensea v2 orders endpoint (public endpoints may be rate-limited).
+    let osOrder = null;
+    try {
+      // NOTE: this endpoint might not return full protocol data without API key — best-effort
+      const osUrl = `https://api.opensea.io/v2/orders/ethereum/seaport/listings?asset_contract_address=${contractInput.value.trim()}&token_ids=${tokenId}`;
+      const r2 = await fetch(osUrl, { headers: { accept: "application/json" }});
+      if(r2.ok){
+        const j2 = await r2.json();
+        if(j2 && j2.orders && j2.orders.length>0) osOrder = j2.orders[0];
+      }
+    } catch(e){ console.warn("OpenSea API err", e); }
+
+    if(osOrder && (osOrder.protocol_data || osOrder.rawData || osOrder.order)){
+      // try seaport.fulfillOrder with osOrder.protocol_data
+      btn.textContent = "FulfillOrder (OpenSea data) icra olunur...";
+      const proto = osOrder.protocol_data || osOrder.rawData || osOrder.order;
+      const { executeAllActions } = await seaport.fulfillOrder({ order: proto, accountAddress: userAddress });
+      const tx = await executeAllActions();
+      alert("Tx göndərildi: " + tx.hash);
+      setTimeout(()=> loadListings(contractInput.value.trim()), 6000);
+      return;
+    }
+
+    // 3) Fallback: We couldn't get protocol data. So we open the marketplace (OpenSea/Reservoir) listing page to let user buy there.
+    btn.textContent = "Redirecting...";
+    // try Reservoir permalink if we had an orderObj id
+    if(orderObj && orderObj.id){
+      window.open(`https://reservoir.tools/orders/${orderObj.id}`, '_blank');
+    } else {
+      // open OpenSea asset page (user can buy there)
+      const contract = contractInput.value.trim();
+      const tokenId = btn.dataset.tokenId;
+      window.open(`https://opensea.io/assets/${contract}/${tokenId}`, '_blank');
+    }
+    alert("Order protocol data tapılmadı. Alışı OpenSea/Reservoir üzərində tamamla və ya mənə backend indexer qurmağı əmr et.");
+  } catch(err){
+    console.error("buyFlow err", err);
+    alert("Xəta: " + (err && (err.message || err.toString()) || "naməlum"));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Buy";
+  }
+}
+
+/* Auto-load default collection on open */
+window.addEventListener('load', async ()=> {
+  contractInput.value = COLLECTION_DEFAULT;
+  await loadListings(contractInput.value.trim());
+});
+</script>
+</body>
+</html>
